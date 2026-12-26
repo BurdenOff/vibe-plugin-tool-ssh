@@ -426,11 +426,7 @@ async function runInstallation(
     // ── Step 7: Retrieve agent details ───────────────────────────────
     updateStep(7, "running");
 
-    let apiKey: string | undefined;
     let tunnelUrl: string | undefined;
-    let hostname = connConfig.host;
-    let platform = "linux";
-    let architecture = "x86_64";
 
     // The API key comes from the agent's own CLI (local key store); the
     // HTTP endpoint needs the key itself.
@@ -439,7 +435,7 @@ async function runInstallation(
       buildAgentKeyCommand(),
       15_000,
     ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
-    apiKey = parseAgentKey(keyOut);
+    const apiKey = parseAgentKey(keyOut);
 
     const { stdout: identityOut } = await sshExec(
       sshClient,
@@ -447,9 +443,9 @@ async function runInstallation(
       5_000,
     ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
     const identity = parseAgentIdentity(identityOut);
-    hostname = identity.hostname ?? hostname;
-    platform = identity.platform ?? platform;
-    architecture = identity.architecture ?? architecture;
+    const hostname = identity.hostname ?? connConfig.host;
+    const platform = identity.platform ?? "linux";
+    const architecture = identity.architecture ?? "x86_64";
 
     // Wait for the tunnel (the tunnel plugin may first install cloudflared).
     let tunnelNote: string | undefined;
