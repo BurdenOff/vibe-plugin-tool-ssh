@@ -11,10 +11,25 @@
 
 import { Elysia } from "elysia";
 import { Client } from "ssh2";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { expandPath } from "../utils/expand-path";
 import { buildVerifiedConnectConfig } from "../utils/ssh-connect.js";
+import {
+  REMOTE_PATH,
+  buildAgentHealthCommand,
+  buildAgentIdentityCommand,
+  buildAgentInstallCommand,
+  buildAgentKeyCommand,
+  buildAgentStartCommand,
+  buildAgentUrlCommand,
+  buildAgentVersionCommand,
+  buildStartLogTailCommand,
+  parseAgentIdentity,
+  parseAgentKey,
+  parseAgentUrl,
+  parseAgentVersion,
+} from "./remote-agent-commands.js";
 import type {
   HostServices,
   SSHConnection,
@@ -28,10 +43,6 @@ import type {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-/** Common PATH setup prepended to all remote commands after bun is installed. */
-const REMOTE_PATH =
-  'export BUN_INSTALL="$HOME/.bun" && export PATH="$BUN_INSTALL/bin:$HOME/.local/bin:$PATH"';
 
 const DEFAULT_REGISTRY = "https://registry.npmjs.org";
 
@@ -223,8 +234,8 @@ async function runInstallation(
       // Strategy 1: Try bun install -g from registry
       const { code: installCode } = await sshExec(
         sshClient,
-        `${REMOTE_PATH} && bun install -g @vibecontrols/vibecontrols-agent --registry ${registryUrl}`,
-        120_000,
+        buildAgentInstallCommand(registryUrl),
+        300_000,
       );
 
       if (installCode !== 0) {
@@ -235,9 +246,16 @@ async function runInstallation(
           "Registry unavailable, transferring directly...",
         );
         try {
-          const agentDir =
-            hostServices.getConfig?.("agent:packageDir") ||
-            `${homedir()}/products/vibecontrols/vibecontrols-agent`;
+          // The fallback packs a local agent checkout, so it only runs when
+          // the operator configured one (agent:packageDir). Without it the
+          // registry failure is the answer.
+          const agentDir = hostServices.getConfig?.("agent:packageDir");
+          if (!agentDir) {
+            return fail(
+              3,
+              `Could not install the agent from ${registryUrl}. Check that the target can reach the registry (curl -I ${registryUrl}), then try again.`,
+            );
+          }
 
           // npm pack runs locally — use the OS tmpdir for cross-platform
           // correctness even though SSH itself only targets POSIX hosts.
@@ -318,54 +336,56 @@ async function runInstallation(
     }
 
     // ── Step 4: Configure agent ──────────────────────────────────────
+    // There is nothing to configure before the first start: the port and the
+    // install consent are passed to `vibe start`, and the tunnel plugin
+    // installs cloudflared itself. This step checks that the installed CLI
+    // runs and records its version.
     updateStep(4, "running");
-
-    // Check if cloudflared is available
-    const { code: cfCheck } = await sshExec(
-      sshClient,
-      "which cloudflared 2>/dev/null",
-    );
-    const hasCloudflared = cfCheck === 0;
-
-    const { code: setupCode, stderr: setupErr } = await sshExec(
-      sshClient,
-      `${REMOTE_PATH} && vibe setup --non-interactive --port ${agentPort}`,
-      30_000,
-    );
-    if (setupCode !== 0) {
-      updateStep(
+    const {
+      code: versionCode,
+      stdout: versionOut,
+      stderr: versionErr,
+    } = await sshExec(sshClient, buildAgentVersionCommand(), 30_000);
+    if (versionCode !== 0) {
+      return fail(
         4,
-        "completed",
-        setupErr
-          ? `Warning: ${setupErr.slice(0, 120)}`
-          : "Configured with defaults",
+        `The agent was installed but 'vibe --version' failed: ${(versionErr || versionOut).slice(0, 200)}`,
       );
-    } else {
-      updateStep(4, "completed", "Agent configured");
     }
+    const agentVersion = parseAgentVersion(versionOut);
+    updateStep(
+      4,
+      "completed",
+      agentVersion ? `Agent ${agentVersion} ready` : "Agent ready",
+    );
 
     // ── Step 5: Start agent daemon ───────────────────────────────────
     updateStep(5, "running");
 
-    // Check if agent already running on this port
+    // Check if an agent already answers on this port
     const { code: portCheck } = await sshExec(
       sshClient,
-      `curl -sf http://127.0.0.1:${agentPort}/health`,
+      buildAgentHealthCommand(agentPort),
       5_000,
     );
     if (portCheck === 0) {
       updateStep(5, "skipped", "Agent already running on this port");
     } else {
-      const tunnelEnv = hasCloudflared ? "" : "AGENT_TUNNEL=false ";
-      // Try vibe start first, fall back to direct bun run for extraction-based installs
-      const { code: startCode, stderr: startErr } = await sshExec(
+      const { code: startCode } = await sshExec(
         sshClient,
-        `${REMOTE_PATH} && ${tunnelEnv}PORT=${agentPort} nohup vibe start > /dev/null 2>&1 & sleep 3 && echo started || ` +
-          `(cd $HOME/.vibecontrols/agent && ${tunnelEnv}PORT=${agentPort} nohup bun run dist/index.js > /tmp/vibe-agent.log 2>&1 & sleep 3 && echo started)`,
-        30_000,
+        buildAgentStartCommand(agentPort),
+        90_000,
       );
-      if (startCode !== 0 && !startErr.includes("already running")) {
-        return fail(5, `Failed to start agent: ${startErr}`);
+      if (startCode !== 0) {
+        const { stdout: logTail } = await sshExec(
+          sshClient,
+          buildStartLogTailCommand(),
+          5_000,
+        ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
+        return fail(
+          5,
+          `Failed to start the agent (exit ${startCode})${logTail ? `: ${logTail.slice(-300)}` : ""}`,
+        );
       }
       updateStep(5, "completed", "Agent started");
     }
@@ -379,7 +399,7 @@ async function runInstallation(
     for (let attempt = 0; attempt < 8; attempt++) {
       const { code: healthCode } = await sshExec(
         sshClient,
-        `curl -sf http://127.0.0.1:${agentPort}/health`,
+        buildAgentHealthCommand(agentPort),
         5_000,
       );
       if (healthCode === 0) {
@@ -390,7 +410,15 @@ async function runInstallation(
     }
 
     if (!healthy) {
-      return fail(6, "Agent health check failed after 8 attempts");
+      const { stdout: logTail } = await sshExec(
+        sshClient,
+        buildStartLogTailCommand(),
+        5_000,
+      ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
+      return fail(
+        6,
+        `The agent did not answer on port ${agentPort} after 8 checks${logTail ? `: ${logTail.slice(-300)}` : ""}`,
+      );
     }
 
     updateStep(6, "completed", "Agent is healthy");
@@ -404,64 +432,55 @@ async function runInstallation(
     let platform = "linux";
     let architecture = "x86_64";
 
-    // Get API key
+    // The API key comes from the agent's own CLI (local key store); the
+    // HTTP endpoint needs the key itself.
     const { stdout: keyOut } = await sshExec(
       sshClient,
-      `curl -sf http://127.0.0.1:${agentPort}/api/agent/api-key`,
-      5_000,
+      buildAgentKeyCommand(),
+      15_000,
     ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
-    if (keyOut) {
-      try {
-        apiKey = JSON.parse(keyOut).apiKey;
-      } catch {
-        /* ignore */
-      }
-    }
+    apiKey = parseAgentKey(keyOut);
 
-    // Get identity
     const { stdout: identityOut } = await sshExec(
       sshClient,
-      `curl -sf http://127.0.0.1:${agentPort}/api/agent/identity`,
+      buildAgentIdentityCommand(agentPort),
       5_000,
     ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
-    if (identityOut) {
-      try {
-        const id = JSON.parse(identityOut);
-        hostname = id.hostname || hostname;
-        platform = id.platform || platform;
-        architecture = id.arch || architecture;
-      } catch {
-        /* ignore */
-      }
-    }
+    const identity = parseAgentIdentity(identityOut);
+    hostname = identity.hostname ?? hostname;
+    platform = identity.platform ?? platform;
+    architecture = identity.architecture ?? architecture;
 
-    // Poll for tunnel URL (if cloudflared is present)
-    if (hasCloudflared) {
-      for (let i = 0; i < 6; i++) {
-        await new Promise((r) => setTimeout(r, 5000));
-        const { stdout: statusOut } = await sshExec(
-          sshClient,
-          `curl -sf http://127.0.0.1:${agentPort}/api/agent/status`,
-          5_000,
-        ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
-        if (statusOut) {
-          try {
-            const s = JSON.parse(statusOut);
-            if (s.tunnelUrl) {
-              tunnelUrl = s.tunnelUrl;
-              break;
-            }
-          } catch {
-            /* ignore */
-          }
-        }
+    // Wait for the tunnel (the tunnel plugin may first install cloudflared).
+    let tunnelNote: string | undefined;
+    for (let i = 0; i < 12; i++) {
+      const { stdout: urlOut } = await sshExec(
+        sshClient,
+        buildAgentUrlCommand(agentPort),
+        15_000,
+      ).catch(() => ({ stdout: "", stderr: "", code: 1 }));
+      const state = parseAgentUrl(urlOut);
+      if (state.tunnelUrl) {
+        tunnelUrl = state.tunnelUrl;
+        break;
       }
+      if (state.status === "disabled") {
+        tunnelNote = "tunnel disabled on the target";
+        break;
+      }
+      if (state.status === "failed") {
+        tunnelNote = `tunnel failed: ${state.tunnelError ?? "unknown error"}`;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 5000));
     }
 
     updateStep(
       7,
       "completed",
-      tunnelUrl ? `Tunnel: ${tunnelUrl}` : "Details retrieved (no tunnel)",
+      tunnelUrl
+        ? `Tunnel: ${tunnelUrl}`
+        : `Details retrieved (no tunnel${tunnelNote ? `: ${tunnelNote}` : ""})`,
     );
 
     job.result = {
