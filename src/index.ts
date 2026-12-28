@@ -200,7 +200,7 @@ export const createPlugin: VibePluginFactory = (
       if (process.platform === "win32") {
         process.stderr.write(
           "  Plugin 'ssh' is not supported on Windows yet — skipping route + provider registration. " +
-            "See https://github.com/algoshred/vibe-plugin-tool-ssh for status.\n",
+            "See https://github.com/BurdenOff/vibe-plugin-tool-ssh for status.\n",
         );
         return;
       }
