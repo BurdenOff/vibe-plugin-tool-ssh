@@ -4,6 +4,9 @@
  * SSH connections, remote command execution, port forwarding,
  * remote terminal sessions (ttyd on destination), and remote agent installation.
  *
+ * Runs on Linux, macOS and Windows agents (BOFF-36198); destinations are
+ * POSIX hosts.
+ *
  * Registers:
  *   - Elysia routes: /api/ssh/*, /api/port-forward/*
  *   - Session provider: "ssh" (for terminal proxy integration)
@@ -193,18 +196,13 @@ export const createPlugin: VibePluginFactory = (
     async onServerStart(app: unknown, hostServices: HostServices) {
       await lifecycle.onServerStart(app, hostServices);
 
-      // SSH plugin is POSIX-only for now: it shells out to `ssh`, `scp`, `chmod`,
-      // `tar`, and uses `nohup` to launch ttyd on the remote host. Windows
-      // OpenSSH coverage and tar packaging differ enough that we don't claim
-      // support yet — see README.
-      if (process.platform === "win32") {
-        process.stderr.write(
-          "  Plugin 'ssh' is not supported on Windows yet — skipping route + provider registration. " +
-            "See https://github.com/BurdenOff/vibe-plugin-tool-ssh for status.\n",
-        );
-        return;
-      }
-
+      // The plugin runs on Linux, macOS and Windows agents. It talks SSH
+      // through the ssh2 library; only the remote terminal (`ssh -L`) and
+      // the direct agent transfer (`scp`) start the local OpenSSH client,
+      // which Windows ships as the optional OpenSSH Client feature. Those
+      // two features name a missing client themselves (BOFF-36198). The
+      // commands they run on the destination stay POSIX: targets are Linux
+      // or macOS hosts.
       // The agent passes a real Elysia instance with the richer HostServices
       // surface — narrow once at the boundary so route factories see the
       // agent shape (sync getConfig, 3-arg registerProvider).
@@ -299,17 +297,6 @@ export const createPlugin: VibePluginFactory = (
       const ssh = program
         .command("ssh")
         .description("SSH connection and remote terminal management");
-
-      // Windows gate: every subcommand below ultimately shells out to POSIX
-      // tooling that has no first-class equivalent on cmd / PowerShell yet.
-      ssh.hook("preAction", () => {
-        if (process.platform === "win32") {
-          process.stderr.write(
-            "SSH plugin is not supported on Windows yet — see issue tracker.\n",
-          );
-          process.exit(1);
-        }
-      });
 
       ssh
         .command("list")

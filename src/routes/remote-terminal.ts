@@ -13,6 +13,7 @@ import { Client } from "ssh2";
 import { createServer } from "node:net";
 import type { Subprocess } from "bun";
 import { expandPath } from "../utils/expand-path";
+import { missingOpenSshReason } from "../utils/local-openssh.js";
 import { buildVerifiedConnectConfig } from "../utils/ssh-connect.js";
 import type {
   HostServices,
@@ -392,6 +393,18 @@ export function createRemoteTerminalRoutes(hostServices: HostServices) {
           if (!connConfig) {
             set.status = 404;
             return { error: "SSH connection not found" };
+          }
+
+          // The terminal reaches the remote ttyd through a local `ssh -L`
+          // forward: name a missing OpenSSH client before connecting.
+          const missingSsh = missingOpenSshReason("ssh");
+          if (missingSsh) {
+            set.status = 412;
+            return {
+              error: "OpenSSH client missing",
+              code: "OPENSSH_CLIENT_MISSING",
+              details: missingSsh,
+            };
           }
 
           const sessionId = globalThis.crypto.randomUUID();

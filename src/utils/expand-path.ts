@@ -10,6 +10,9 @@ import { resolve } from "node:path";
 export function expandPath(p: string): string {
   if (!p) return p;
   if (p === "~") return homedir();
-  if (p.startsWith("~/")) return resolve(homedir(), p.slice(2));
+  // `~\` is the same on Windows, where people type backslashes.
+  if (p.startsWith("~/") || p.startsWith("~\\")) {
+    return resolve(homedir(), p.slice(2));
+  }
   return resolve(p);
 }
