@@ -4,12 +4,27 @@ SSH connections & port forwarding plugin for [VibeControls Agent](https://www.np
 
 ## Platform support
 
-This plugin is **POSIX-only** for now (Linux, macOS, WSL). It shells out to
-`ssh`, `scp`, `chmod`, `tar`, and uses `nohup` to launch `ttyd` on the remote
-host. Native Windows support (cmd / PowerShell) is not yet implemented — the
-plugin self-disables on `process.platform === "win32"` and the CLI subcommands
-exit early with a "not supported on Windows yet" message. Track progress in the
-issue tracker.
+The plugin runs on Linux, macOS and Windows agents. SSH connections, saved
+hosts, remote commands, port forwarding and the SSH config import use the
+built-in ssh2 library and need no local program.
+
+Two features start the OpenSSH client on the agent's machine:
+
+- the remote terminal opens a local `ssh -N -L` port forward to `ttyd` on the
+  destination;
+- the direct agent transfer (used only when the destination cannot reach the
+  npm registry and `agent:packageDir` is set) copies the package with `scp`.
+
+Linux and macOS include the client. Windows 10, Windows 11 and Windows Server
+2019 or newer include it as the optional feature **OpenSSH Client**, which is
+on by default. If it was removed, those two features answer with a reason
+that names the missing program and how to add it again (Settings > System >
+Optional features, or `Add-WindowsCapability -Online -Name
+OpenSSH.Client~~~~0.0.1.0` in an administrator PowerShell).
+
+Destinations are Linux or macOS hosts: the commands the plugin runs there
+(`ttyd`, `tar`, `chmod`, `nohup`) are POSIX commands. A private key path may
+start with `~/` or, on Windows, `~\`.
 
 ## Installation
 

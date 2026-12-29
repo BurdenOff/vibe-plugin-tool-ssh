@@ -14,6 +14,7 @@ import { Client } from "ssh2";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { expandPath } from "../utils/expand-path";
+import { missingOpenSshReason } from "../utils/local-openssh.js";
 import { buildVerifiedConnectConfig } from "../utils/ssh-connect.js";
 import {
   REMOTE_PATH,
@@ -256,6 +257,10 @@ async function runInstallation(
               `Could not install the agent from ${registryUrl}. Check that the target can reach the registry (curl -I ${registryUrl}), then try again.`,
             );
           }
+
+          // The transfer uses the local scp: name it when it is missing.
+          const missingScp = missingOpenSshReason("scp");
+          if (missingScp) return fail(3, missingScp);
 
           // npm pack runs locally — use the OS tmpdir for cross-platform
           // correctness even though SSH itself only targets POSIX hosts.
