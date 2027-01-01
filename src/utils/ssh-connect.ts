@@ -8,14 +8,18 @@
 import type { ConnectConfig } from "ssh2";
 
 import type { SSHConnection } from "../types.js";
-import { expandPath } from "./expand-path.js";
 import {
   createHostVerifier,
   type HostVerifierOptions,
 } from "./host-verifier.js";
+import { readPrivateKeyFile } from "./ssh-errors.js";
 
 export async function buildVerifiedConnectConfig(
   conn: SSHConnection,
+  /**
+   * `onReject` hears why a server key was refused, for a plain message
+   * (see `describeSshError`).
+   */
   extra?: Partial<
     Omit<HostVerifierOptions, "host" | "port" | "hostKeyFingerprint">
   >,
@@ -30,12 +34,14 @@ export async function buildVerifiedConnectConfig(
       hostKeyFingerprint: conn.hostKeyFingerprint,
       knownHostsPath: extra?.knownHostsPath,
       approveFirstUse: extra?.approveFirstUse,
+      onReject: extra?.onReject,
     }),
   };
 
   if (conn.privateKeyPath) {
-    const file = Bun.file(expandPath(conn.privateKeyPath));
-    cfg.privateKey = Buffer.from(await file.arrayBuffer());
+    // A missing or unreadable key file says which file, on which machine,
+    // and what to do (BOFF-36198), instead of a raw ENOENT.
+    cfg.privateKey = await readPrivateKeyFile(conn.privateKeyPath);
   } else if (conn.password) {
     cfg.password = conn.password;
   }
