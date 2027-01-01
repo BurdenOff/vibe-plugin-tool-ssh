@@ -106,6 +106,7 @@
         "lint",
         "typecheck",
         "build",
+        "test",
         "knip"
       ]
     },
