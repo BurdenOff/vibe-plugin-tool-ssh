@@ -17,6 +17,10 @@ import { expandPath } from "../utils/expand-path";
 import { missingOpenSshReason } from "../utils/local-openssh.js";
 import { buildVerifiedConnectConfig } from "../utils/ssh-connect.js";
 import {
+  describeSshError,
+  type HostKeyRejection,
+} from "../utils/ssh-errors.js";
+import {
   REMOTE_PATH,
   buildAgentHealthCommand,
   buildAgentIdentityCommand,
@@ -162,16 +166,29 @@ async function runInstallation(
   }
 
   try {
-    const connectConfig = await buildConnectConfig(connConfig);
-
     // ── Step 0: Connect ──────────────────────────────────────────────
     updateStep(0, "running");
 
-    await new Promise<void>((resolve, reject) => {
-      sshClient.on("ready", () => resolve());
-      sshClient.on("error", (err) => reject(err));
-      sshClient.connect({ ...connectConfig, readyTimeout: 15_000 });
-    });
+    // Reading the key and the handshake fail on the connect step, with the
+    // cause and the next step in plain words (BOFF-36198).
+    let hostKeyRejection: HostKeyRejection | null = null;
+    try {
+      const connectConfig = await buildConnectConfig(connConfig, {
+        onReject: (rejection) => {
+          hostKeyRejection = rejection;
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        sshClient.on("ready", () => resolve());
+        sshClient.on("error", (err) => reject(err));
+        sshClient.connect({ ...connectConfig, readyTimeout: 15_000 });
+      });
+    } catch (connectErr) {
+      return fail(
+        0,
+        describeSshError(connectErr, connConfig, hostKeyRejection),
+      );
+    }
 
     updateStep(0, "completed", "Connected successfully");
 
@@ -748,13 +765,25 @@ export function createRemoteAgentInstallRoutes(hostServices: HostServices) {
         }
 
         const sshClient = new Client();
-        const connectConfig = await buildConnectConfig(connConfig);
-
-        await new Promise<void>((resolve, reject) => {
-          sshClient.on("ready", () => resolve());
-          sshClient.on("error", (err) => reject(err));
-          sshClient.connect({ ...connectConfig, readyTimeout: 15_000 });
-        });
+        let hostKeyRejection: HostKeyRejection | null = null;
+        try {
+          const connectConfig = await buildConnectConfig(connConfig, {
+            onReject: (rejection) => {
+              hostKeyRejection = rejection;
+            },
+          });
+          await new Promise<void>((resolve, reject) => {
+            sshClient.on("ready", () => resolve());
+            sshClient.on("error", (err) => reject(err));
+            sshClient.connect({ ...connectConfig, readyTimeout: 15_000 });
+          });
+        } catch (connectErr) {
+          sshClient.end();
+          set.status = 502;
+          return {
+            error: describeSshError(connectErr, connConfig, hostKeyRejection),
+          };
+        }
 
         try {
           // Stop running agent processes

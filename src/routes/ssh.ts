@@ -9,6 +9,10 @@
 import { Elysia } from "elysia";
 import { Client } from "ssh2";
 import { buildVerifiedConnectConfig } from "../utils/ssh-connect.js";
+import {
+  describeSshError,
+  type HostKeyRejection,
+} from "../utils/ssh-errors.js";
 import type {
   HostServices,
   SSHConnection,
@@ -152,7 +156,22 @@ export function createSSHRoutes(hostServices: HostServices) {
           let output = "";
           let errorOutput = "";
 
-          const connectConfig = await buildConnectConfig(connectionConfig);
+          // Connection failures say why in plain words (BOFF-36198).
+          let hostKeyRejection: HostKeyRejection | null = null;
+          let connectConfig: Awaited<ReturnType<typeof buildConnectConfig>>;
+          try {
+            connectConfig = await buildConnectConfig(connectionConfig, {
+              onReject: (rejection) => {
+                hostKeyRejection = rejection;
+              },
+            });
+          } catch (keyErr) {
+            set.status = 500;
+            return {
+              error: "SSH connection failed",
+              details: describeSshError(keyErr, connectionConfig),
+            };
+          }
 
           return new Promise((resolve) => {
             conn.on("ready", () => {
@@ -217,11 +236,24 @@ export function createSSHRoutes(hostServices: HostServices) {
               set.status = 500;
               resolve({
                 error: "SSH connection failed",
-                details: err.message,
+                details: describeSshError(
+                  err,
+                  connectionConfig,
+                  hostKeyRejection,
+                ),
               });
             });
 
-            conn.connect(connectConfig);
+            try {
+              conn.connect(connectConfig);
+            } catch (connectErr) {
+              // ssh2 throws at once for a key it cannot parse.
+              set.status = 500;
+              resolve({
+                error: "SSH connection failed",
+                details: describeSshError(connectErr, connectionConfig),
+              });
+            }
           });
         } catch (error) {
           set.status = 500;
@@ -249,7 +281,23 @@ export function createSSHRoutes(hostServices: HostServices) {
           }
 
           const conn = new Client();
-          const testConfig = await buildConnectConfig(connectionConfig);
+          // Connection failures say why in plain words (BOFF-36198).
+          let hostKeyRejection: HostKeyRejection | null = null;
+          let testConfig: Awaited<ReturnType<typeof buildConnectConfig>>;
+          try {
+            testConfig = await buildConnectConfig(connectionConfig, {
+              onReject: (rejection) => {
+                hostKeyRejection = rejection;
+              },
+            });
+          } catch (keyErr) {
+            set.status = 500;
+            return {
+              success: false,
+              error: "Connection failed",
+              details: describeSshError(keyErr, connectionConfig),
+            };
+          }
 
           return new Promise((resolve) => {
             conn.on("ready", () => {
@@ -262,14 +310,28 @@ export function createSSHRoutes(hostServices: HostServices) {
               resolve({
                 success: false,
                 error: "Connection failed",
-                details: err.message,
+                details: describeSshError(
+                  err,
+                  connectionConfig,
+                  hostKeyRejection,
+                ),
               });
             });
 
-            conn.connect({
-              ...testConfig,
-              readyTimeout: 10_000,
-            });
+            try {
+              conn.connect({
+                ...testConfig,
+                readyTimeout: 10_000,
+              });
+            } catch (connectErr) {
+              // ssh2 throws at once for a key it cannot parse.
+              set.status = 500;
+              resolve({
+                success: false,
+                error: "Connection failed",
+                details: describeSshError(connectErr, connectionConfig),
+              });
+            }
           });
         } catch (error) {
           set.status = 500;

@@ -25,6 +25,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { expandPath } from "./expand-path.js";
+import type { HostKeyRejection } from "./ssh-errors.js";
 
 export interface HostVerifierOptions {
   host: string;
@@ -38,6 +39,11 @@ export interface HostVerifierOptions {
    * Even when true, a changed or revoked host key is ALWAYS rejected.
    */
   approveFirstUse?: boolean;
+  /**
+   * Told why a server key was refused, so the caller can say so in plain
+   * words instead of ssh2's "Host denied (verification failed)" (BOFF-36198).
+   */
+  onReject?: (rejection: HostKeyRejection) => void;
 }
 
 export interface KnownHostsEntry {
@@ -207,10 +213,22 @@ export function createHostVerifier(
       ? keyInput
       : Buffer.from(keyInput, "hex");
     if (key.length === 0) return false;
+    const reject = (reason: HostKeyRejection["reason"]): false => {
+      options.onReject?.({
+        reason,
+        fingerprint: computeHostKeySha256(key).openssh,
+        knownHostsPath,
+        target,
+      });
+      return false;
+    };
 
     // 1. Pinned fingerprint takes precedence and must match exactly.
     if (options.hostKeyFingerprint) {
-      return matchesPinnedFingerprint(key, options.hostKeyFingerprint);
+      return (
+        matchesPinnedFingerprint(key, options.hostKeyFingerprint) ||
+        reject("pinned-mismatch")
+      );
     }
 
     // 2. Read known_hosts and evaluate matching entries for (host, port).
@@ -220,7 +238,7 @@ export function createHostVerifier(
         entries = parseKnownHosts(readFileSync(knownHostsPath, "utf-8"));
       } catch {
         // Unreadable known_hosts must fail closed.
-        return false;
+        return reject("known-hosts-unreadable");
       }
     }
 
@@ -231,7 +249,7 @@ export function createHostVerifier(
     // Reject revoked keys immediately.
     for (const entry of matchingEntries) {
       if (entry.marker === "@revoked" && safeEqualBuffers(entry.keyData, key)) {
-        return false;
+        return reject("revoked");
       }
     }
 
@@ -240,8 +258,9 @@ export function createHostVerifier(
     );
 
     if (trustedEntries.length > 0) {
-      return trustedEntries.some((entry) =>
-        safeEqualBuffers(entry.keyData, key),
+      return (
+        trustedEntries.some((entry) => safeEqualBuffers(entry.keyData, key)) ||
+        reject("changed")
       );
     }
 
@@ -251,10 +270,10 @@ export function createHostVerifier(
         appendKnownHostEntry(knownHostsPath, target, key);
         return true;
       } catch {
-        return false;
+        return reject("known-hosts-unwritable");
       }
     }
 
-    return false;
+    return reject("unknown");
   };
 }
