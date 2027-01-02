@@ -4,6 +4,11 @@
  * Installs vibecontrols-agent on a target server via SSH. This is a
  * long-running operation — progress is reported via WebSocket events.
  *
+ * The installer never registers the new agent with a workspace and never
+ * sends any credential to the target. When registration is requested the
+ * job ends "failed" with a message that the agent is installed and must be
+ * paired from the app (BOFF-37127).
+ *
  * Registry URL resolution (for @vibecontrols packages):
  *   1. hostServices.getPluginRegistry() — reads from agent config/env
  *   2. Fallback: https://registry.npmjs.org
@@ -74,7 +79,7 @@ async function getConnectionById(
 const buildConnectConfig = buildVerifiedConnectConfig;
 
 function sshExec(
-  client: Client,
+  client: InstallSshClient,
   command: string,
   timeoutMs = 60_000,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
@@ -110,7 +115,7 @@ function sshExec(
 // Installation step definitions
 // ---------------------------------------------------------------------------
 
-const INSTALL_STEPS: Array<{ name: string }> = [
+export const INSTALL_STEPS: Array<{ name: string }> = [
   { name: "connect" },
   { name: "detect_os" },
   { name: "install_bun" },
@@ -122,19 +127,82 @@ const INSTALL_STEPS: Array<{ name: string }> = [
   { name: "register" },
 ];
 
+/** Index of the "register" step in {@link INSTALL_STEPS}. */
+export const REGISTER_STEP = INSTALL_STEPS.findIndex(
+  (s) => s.name === "register",
+);
+
+/** A fresh job with every step pending. */
+export function createInstallJob(connectionId: string): RemoteAgentInstallJob {
+  return {
+    id: globalThis.crypto.randomUUID(),
+    connectionId,
+    status: "running",
+    steps: INSTALL_STEPS.map((s) => ({
+      name: s.name,
+      status: "pending" as const,
+    })),
+    currentStep: 0,
+    startedAt: new Date().toISOString(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Registration outcome (BOFF-37127)
+// ---------------------------------------------------------------------------
+
+/**
+ * The job error when registration was requested. The install itself worked,
+ * so the message says so and names the one step left: pairing from the app.
+ */
+export function buildNotRegisteredMessage(host: string): string {
+  return (
+    `The agent was installed on ${host} but was not registered with your workspace. ` +
+    `To finish, pair it from the VibeControls app: run \`vibe pair\` on ${host} and approve the code in the app.`
+  );
+}
+
+/** The register step's note when registration was not requested. */
+export function buildRegistrationNotRequestedMessage(): string {
+  return "Not registered with a workspace. Pair the agent from the VibeControls app (run `vibe pair` on the server) to add it.";
+}
+
+// ---------------------------------------------------------------------------
+// Dependencies (replaceable in tests)
+// ---------------------------------------------------------------------------
+
+/** The SSH client surface the installer uses. */
+export type InstallSshClient = Pick<Client, "on" | "connect" | "exec" | "end">;
+
+export interface InstallDeps {
+  createClient: () => InstallSshClient;
+  buildConnectConfig: typeof buildVerifiedConnectConfig;
+  sleep: (ms: number) => Promise<void>;
+}
+
+const defaultDeps: InstallDeps = {
+  createClient: () => new Client(),
+  buildConnectConfig: buildVerifiedConnectConfig,
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+};
+
 // ---------------------------------------------------------------------------
 // Run the installation pipeline
 // ---------------------------------------------------------------------------
 
-async function runInstallation(
+export async function runInstallation(
   job: RemoteAgentInstallJob,
   connConfig: SSHConnection,
   agentPort: number,
   hostServices: HostServices,
+  // agentName is accepted for API compatibility; it was only used by the
+  // removed in-installer registration.
   options: { autoRegister?: boolean; agentName?: string } = {},
+  deps: InstallDeps = defaultDeps,
 ): Promise<void> {
   const { broadcast } = hostServices;
-  const sshClient = new Client();
+  const { sleep } = deps;
+  const sshClient = deps.createClient();
 
   // Resolve registry URL from agent config
   const registryUrl = hostServices.getPluginRegistry?.() ?? DEFAULT_REGISTRY;
@@ -173,7 +241,7 @@ async function runInstallation(
     // cause and the next step in plain words (BOFF-36198).
     let hostKeyRejection: HostKeyRejection | null = null;
     try {
-      const connectConfig = await buildConnectConfig(connConfig, {
+      const connectConfig = await deps.buildConnectConfig(connConfig, {
         onReject: (rejection) => {
           hostKeyRejection = rejection;
         },
@@ -267,7 +335,7 @@ async function runInstallation(
           // The fallback packs a local agent checkout, so it only runs when
           // the operator configured one (agent:packageDir). Without it the
           // registry failure is the answer.
-          const agentDir = hostServices.getConfig?.("agent:packageDir");
+          const agentDir = await hostServices.getConfig?.("agent:packageDir");
           if (!agentDir) {
             return fail(
               3,
@@ -415,7 +483,7 @@ async function runInstallation(
     // ── Step 6: Verify health ────────────────────────────────────────
     updateStep(6, "running");
 
-    await new Promise((r) => setTimeout(r, 3000));
+    await sleep(3000);
 
     let healthy = false;
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -428,7 +496,7 @@ async function runInstallation(
         healthy = true;
         break;
       }
-      await new Promise((r) => setTimeout(r, 2000));
+      await sleep(2000);
     }
 
     if (!healthy) {
@@ -490,7 +558,7 @@ async function runInstallation(
         tunnelNote = `tunnel failed: ${state.tunnelError ?? "unknown error"}`;
         break;
       }
-      await new Promise((r) => setTimeout(r, 5000));
+      await sleep(5000);
     }
 
     updateStep(
@@ -511,111 +579,20 @@ async function runInstallation(
       architecture,
     };
 
-    // ── Step 8: Auto-register with backend ───────────────────────────
-    if (
-      options.autoRegister &&
-      hostServices.isGatewayConfigured?.() &&
-      hostServices.workspaceQuery
-    ) {
-      updateStep(8, "running");
-
-      const workspaceId = hostServices.getWorkspaceId?.();
-      if (!workspaceId) {
-        updateStep(8, "skipped", "No workspace ID configured");
-      } else {
-        try {
-          const agentName =
-            options.agentName || hostname || connConfig.serverName;
-          const mutation = `
-            mutation RegisterInstalledAgent($workspaceId: ID!, $input: RegisterInstalledAgentInput!) {
-              registerInstalledAgent(workspaceId: $workspaceId, input: $input) {
-                id name hostname
-              }
-            }
-          `;
-
-          const result = await hostServices.workspaceQuery<{
-            registerInstalledAgent: {
-              id: string;
-              name: string;
-              hostname: string;
-            };
-          }>(mutation, {
-            workspaceId,
-            input: {
-              name: agentName,
-              hostname,
-              platform,
-              architecture,
-              apiUrl: `http://${connConfig.host}:${agentPort}`,
-              tunnelUrl: tunnelUrl || undefined,
-              agentApiKey: apiKey || undefined,
-            },
-          });
-
-          if (result.errors?.length) {
-            updateStep(8, "failed", result.errors[0]?.message);
-          } else {
-            const agentRecord = result.data?.registerInstalledAgent;
-            if (agentRecord) {
-              job.result!.backendAgentId = agentRecord.id;
-
-              // Push gateway auth to the remote agent so it can
-              // authenticate with the backend independently
-              if (apiKey && hostServices.getConfig) {
-                const gwPayload = JSON.stringify({
-                  tenantApiUrl:
-                    hostServices.getConfig("gateway-auth:globalGatewayUrl") ||
-                    "",
-                  workspacesApiUrl:
-                    hostServices.getConfig(
-                      "gateway-auth:workspaceGatewayUrl",
-                    ) || "",
-                  appClientId:
-                    hostServices.getConfig("gateway-auth:clientId") || "",
-                  appClientSecret:
-                    hostServices.getConfig("gateway-auth:clientSecret") || "",
-                  workspaceId,
-                  agentRecordId: agentRecord.id,
-                });
-
-                // Write to a temp file to avoid shell escaping issues
-                await sshExec(
-                  sshClient,
-                  `echo '${gwPayload.replace(/'/g, "'\\''")}' > /tmp/.vc-gw-auth.json && ` +
-                    `curl -sf -X POST http://127.0.0.1:${agentPort}/api/agent/gateway-auth ` +
-                    `-H 'Content-Type: application/json' ` +
-                    `-H 'x-agent-api-key: ${apiKey}' ` +
-                    `-d @/tmp/.vc-gw-auth.json && ` +
-                    `rm -f /tmp/.vc-gw-auth.json`,
-                  15_000,
-                ).catch(() => {
-                  /* gateway push is best-effort */
-                });
-              }
-
-              updateStep(
-                8,
-                "completed",
-                `Registered as "${agentRecord.name}" (${agentRecord.id.slice(0, 8)})`,
-              );
-            }
-          }
-        } catch (regErr) {
-          updateStep(
-            8,
-            "failed",
-            regErr instanceof Error ? regErr.message : "Registration failed",
-          );
-        }
-      }
-    } else {
-      updateStep(
-        8,
-        "skipped",
-        "Auto-registration not requested or gateway not configured",
-      );
+    // ── Step 8: Register with the workspace ─────────────────────────
+    // The installer does not register the new agent. Registering it here
+    // would mean handing the target a long-lived workspace credential
+    // (this agent's own gateway client secret), so no credential of any
+    // kind is sent to the target. The new agent joins the workspace
+    // through pairing, which issues it its own credential (BOFF-37127).
+    if (options.autoRegister) {
+      return fail(REGISTER_STEP, buildNotRegisteredMessage(connConfig.host));
     }
+    updateStep(
+      REGISTER_STEP,
+      "skipped",
+      buildRegistrationNotRequestedMessage(),
+    );
 
     // Done
     job.status = "completed";
@@ -638,7 +615,10 @@ async function runInstallation(
 // Route factory
 // ---------------------------------------------------------------------------
 
-export function createRemoteAgentInstallRoutes(hostServices: HostServices) {
+export function createRemoteAgentInstallRoutes(
+  hostServices: HostServices,
+  deps: InstallDeps = defaultDeps,
+) {
   const { storage } = hostServices;
 
   return (
@@ -680,26 +660,20 @@ export function createRemoteAgentInstallRoutes(hostServices: HostServices) {
           return { error: "SSH connection not found" };
         }
 
-        const jobId = globalThis.crypto.randomUUID();
-        const job: RemoteAgentInstallJob = {
-          id: jobId,
-          connectionId,
-          status: "running",
-          steps: INSTALL_STEPS.map((s) => ({
-            name: s.name,
-            status: "pending" as const,
-          })),
-          currentStep: 0,
-          startedAt: new Date().toISOString(),
-        };
+        const job = createInstallJob(connectionId);
+        const jobId = job.id;
 
         installJobs.set(jobId, job);
 
         // Run installation asynchronously
-        runInstallation(job, connConfig, agentPort, hostServices, {
-          autoRegister,
-          agentName,
-        }).catch(() => {
+        runInstallation(
+          job,
+          connConfig,
+          agentPort,
+          hostServices,
+          { autoRegister, agentName },
+          deps,
+        ).catch(() => {
           // Errors handled inside runInstallation
         });
 
@@ -727,26 +701,21 @@ export function createRemoteAgentInstallRoutes(hostServices: HostServices) {
           const connConfig = await getConnectionById(storage, connectionId);
           if (!connConfig) continue;
 
-          const jobId = globalThis.crypto.randomUUID();
-          const job: RemoteAgentInstallJob = {
-            id: jobId,
-            connectionId,
-            status: "running",
-            steps: INSTALL_STEPS.map((s) => ({
-              name: s.name,
-              status: "pending" as const,
-            })),
-            currentStep: 0,
-            startedAt: new Date().toISOString(),
-          };
+          const job = createInstallJob(connectionId);
+          const jobId = job.id;
 
           installJobs.set(jobId, job);
           jobs.push({ connectionId, jobId });
 
           // Run each installation asynchronously (in parallel)
-          runInstallation(job, connConfig, agentPort, hostServices, {
-            autoRegister,
-          }).catch(() => {});
+          runInstallation(
+            job,
+            connConfig,
+            agentPort,
+            hostServices,
+            { autoRegister },
+            deps,
+          ).catch(() => {});
         }
 
         return { jobs, total: jobs.length };

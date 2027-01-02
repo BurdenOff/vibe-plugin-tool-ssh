@@ -205,7 +205,7 @@ export const createPlugin: VibePluginFactory = (
       // or macOS hosts.
       // The agent passes a real Elysia instance with the richer HostServices
       // surface — narrow once at the boundary so route factories see the
-      // agent shape (sync getConfig, 3-arg registerProvider).
+      // agent shape (async getConfig, 3-arg registerProvider).
       const elysiaApp = app as { use: (plugin: unknown) => unknown };
       const agentHost = hostServices as unknown as AgentHostServices;
 

@@ -6,7 +6,7 @@
  * `@vibecontrols/plugin-sdk` — do NOT redeclare them here.
  *
  * The agent's runtime exposes a richer HostServices surface (3-arg
- * `registerProvider`, sync `getConfig` / `getAgentRecordId` /
+ * `registerProvider`, async `getConfig` / `getAgentRecordId` /
  * `getWorkspaceId`) than the SDK's neutral contract. Routes / install
  * helpers in this plugin reference that richer shape via
  * `AgentHostServices` below; the plugin entry-point in `src/index.ts`
@@ -54,13 +54,14 @@ export interface AgentHostServices {
   eventBus?: AgentEventBus;
   serviceRegistry?: AgentServiceRegistry;
   broadcast?: BroadcastFn;
-  getConfig?(key: string): string | undefined;
+  /** Async on the agent host: always await it. */
+  getConfig?(key: string): Promise<string | undefined>;
   getPluginRegistry?(): string;
   getAgentBaseUrl?(): string;
   getAgentVersion?(): string;
   isGatewayConfigured?(): boolean;
-  getAgentRecordId?(): string | null;
-  getWorkspaceId?(): string | null;
+  getAgentRecordId?(): Promise<string | null>;
+  getWorkspaceId?(): Promise<string | null>;
   workspaceQuery?<T = Record<string, unknown>>(
     query: string,
     variables?: Record<string, unknown>,
